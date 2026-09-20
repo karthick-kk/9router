@@ -118,7 +118,7 @@ const isOpenAICompatibleNode = (provider) => String(provider || "").startsWith("
 // Returns valid thinking levels for a model, or null when the model has no reasoning.
 export function getThinkingLevels(provider, model) {
   const normalizedProvider = provider === "ag" ? "antigravity" : provider;
-  if (normalizedProvider === "kiro" && resolveKiroEffortPath(model) === null) return null;
+  if ((normalizedProvider === "kiro" || normalizedProvider === "kiro-cli") && resolveKiroEffortPath(model) === null) return null;
   const caps = getCapabilitiesForModel(normalizedProvider, model);
   if (!caps.reasoning) return null;
   const baseId = String(model || "").replace(/\([^()]+\)\s*$/, "");
