@@ -13,6 +13,7 @@ import { OAUTH_PROVIDERS, APIKEY_PROVIDERS, FREE_PROVIDERS, FREE_TIER_PROVIDERS,
 import { parseSearchQuery, matchesSearch } from "@/shared/utils/modelSearchFilter";
 import { getDeactivatedProviderIds } from "@/shared/utils/connectionStatus";
 import { NO_AUTH_PROVIDER_IDS, LIVE_CATALOG_PROVIDERS, liveModelCaps } from "@/shared/utils/selectableModels";
+import { loadPickerData, summarizePickerFailures } from "@/shared/utils/pickerData";
 
 // Provider order: OAuth first, then Free Tier, then API Key (matches dashboard/providers)
 const PROVIDER_ORDER = [
@@ -31,7 +32,8 @@ const PROVIDER_ORDER = [
 // same provider produce the same picker value (`alias/id`), so keeping the first
 // avoids duplicate rows. There is no per-connection metadata to preserve beyond
 // {id,name}. Empty array means "nothing live" so callers keep the static fallback.
-function useLiveProviderModels(isOpen, connectionIds, label) {
+// reloadKey re-runs the fetch for unchanged connection ids (the modal's Retry button).
+function useLiveProviderModels(isOpen, connectionIds, label, reloadKey = 0) {
   const [models, setModels] = useState([]);
   const idsKey = (connectionIds ?? []).join("|");
 
@@ -65,7 +67,7 @@ function useLiveProviderModels(isOpen, connectionIds, label) {
       });
 
     return () => { cancelled = true; };
-  }, [isOpen, idsKey, label]);
+  }, [isOpen, idsKey, label, reloadKey]);
 
   return models;
 }
@@ -88,24 +90,15 @@ export default function ModelSelectModal({
   closeOnSelect = true,
   allowProviderWildcard = false,
 }) {
-  // Live-fetched connections on modal open, fallback to activeProviders prop
+  // Live-fetched connections on modal open, fallback to activeProviders prop. Stays null
+  // until a request has succeeded, so a failed load keeps the parent's list instead of
+  // replacing it with nothing.
   const [fetchedConnections, setFetchedConnections] = useState(null);
-
-  const fetchConnections = async () => {
-    try {
-      const res = await fetch("/api/providers");
-      if (!res.ok) throw new Error(`Failed to fetch providers: ${res.status}`);
-      const data = await res.json();
-      setFetchedConnections(data.connections || []);
-    } catch (error) {
-      console.error("Error fetching providers in ModelSelectModal:", error);
-      setFetchedConnections([]);
-    }
-  };
-
-  useEffect(() => {
-    if (isOpen) fetchConnections();
-  }, [isOpen]);
+  // Side requests that failed on the last load ({ providers: 401, ... }; 0 = network
+  // error), and a counter that re-runs the load when the user presses Retry.
+  const [loadFailures, setLoadFailures] = useState({});
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const retryLoad = () => setLoadAttempt((n) => n + 1);
 
   const effectiveConnections = useMemo(() => {
     return fetchedConnections !== null ? fetchedConnections : (activeProviders || []);
@@ -153,77 +146,41 @@ export default function ModelSelectModal({
   const commandcodeConnectionIds = liveConnectionIdsByProvider.commandcode;
   const kiroCliConnectionIds = liveConnectionIdsByProvider["kiro-cli"];
 
-  const cursorModels = useLiveProviderModels(isOpen, cursorConnectionIds, "Cursor");
-  const clineModels = useLiveProviderModels(isOpen, clineConnectionIds, "Cline");
-  const clinepassModels = useLiveProviderModels(isOpen, clinepassConnectionIds, "ClinePass");
-  const zedModels = useLiveProviderModels(isOpen, zedConnectionIds, "Zed");
-  const claudeModels = useLiveProviderModels(isOpen, claudeConnectionIds, "Claude");
-  const commandcodeModels = useLiveProviderModels(isOpen, commandcodeConnectionIds, "CommandCode");
-  const kiroCliModels = useLiveProviderModels(isOpen, kiroCliConnectionIds, "Kiro CLI");
+  const cursorModels = useLiveProviderModels(isOpen, cursorConnectionIds, "Cursor", loadAttempt);
+  const clineModels = useLiveProviderModels(isOpen, clineConnectionIds, "Cline", loadAttempt);
+  const clinepassModels = useLiveProviderModels(isOpen, clinepassConnectionIds, "ClinePass", loadAttempt);
+  const zedModels = useLiveProviderModels(isOpen, zedConnectionIds, "Zed", loadAttempt);
+  const claudeModels = useLiveProviderModels(isOpen, claudeConnectionIds, "Claude", loadAttempt);
+  const commandcodeModels = useLiveProviderModels(isOpen, commandcodeConnectionIds, "CommandCode", loadAttempt);
+  const kiroCliModels = useLiveProviderModels(isOpen, kiroCliConnectionIds, "Kiro CLI", loadAttempt);
 
-  const fetchCombos = async () => {
-    try {
-      const res = await fetch("/api/combos");
-      if (!res.ok) throw new Error(`Failed to fetch combos: ${res.status}`);
-      const data = await res.json();
-      setCombos(data.combos || []);
-    } catch (error) {
-      console.error("Error fetching combos:", error);
-      setCombos([]);
-    }
-  };
-
+  // One load per open (and per Retry). Only a successful response replaces what is
+  // already held: a failed request keeps the last good data, or the parent's
+  // activeProviders before the first success, instead of reading as "nothing
+  // configured". Each response is applied as it lands so the list fills in progressively.
   useEffect(() => {
-    if (isOpen) fetchCombos();
-  }, [isOpen]);
+    if (!isOpen) return undefined;
+    let cancelled = false;
+    const requests = [
+      { key: "providers", url: "/api/providers", pick: (d) => d.connections || [], apply: setFetchedConnections },
+      { key: "combos", url: "/api/combos", pick: (d) => d.combos || [], apply: setCombos },
+      { key: "nodes", url: "/api/provider-nodes", pick: (d) => d.nodes || [], apply: setProviderNodes },
+      { key: "custom", url: "/api/models/custom", pick: (d) => d.models || [], apply: setCustomModels },
+      { key: "disabled", url: "/api/models/disabled", pick: (d) => d.disabled || {}, apply: setDisabledModels },
+    ];
+    loadPickerData(requests, { isCancelled: () => cancelled }).then((failures) => {
+      if (cancelled) return;
+      if (Object.keys(failures).length > 0) console.warn("ModelSelectModal: some requests failed", failures);
+      setLoadFailures(failures);
+    });
+    return () => {
+      cancelled = true;
+      // Drop the previous attempt's warning so a Retry (or reopening) starts clean.
+      setLoadFailures({});
+    };
+  }, [isOpen, loadAttempt]);
 
-  const fetchProviderNodes = async () => {
-    try {
-      const res = await fetch("/api/provider-nodes");
-      if (!res.ok) throw new Error(`Failed to fetch provider nodes: ${res.status}`);
-      const data = await res.json();
-      setProviderNodes(data.nodes || []);
-    } catch (error) {
-      console.error("Error fetching provider nodes:", error);
-      setProviderNodes([]);
-    }
-  };
-
-  useEffect(() => {
-    if (isOpen) fetchProviderNodes();
-  }, [isOpen]);
-
-  const fetchCustomModels = async () => {
-    try {
-      const res = await fetch("/api/models/custom");
-      if (!res.ok) throw new Error(`Failed to fetch custom models: ${res.status}`);
-      const data = await res.json();
-      setCustomModels(data.models || []);
-    } catch (error) {
-      console.error("Error fetching custom models:", error);
-      setCustomModels([]);
-    }
-  };
-
-  useEffect(() => {
-    if (isOpen) fetchCustomModels();
-  }, [isOpen]);
-
-  const fetchDisabledModels = async () => {
-    try {
-      const res = await fetch("/api/models/disabled");
-      if (!res.ok) throw new Error(`Failed to fetch disabled models: ${res.status}`);
-      const data = await res.json();
-      setDisabledModels(data.disabled || {});
-    } catch (error) {
-      console.error("Error fetching disabled models:", error);
-      setDisabledModels({});
-    }
-  };
-
-  useEffect(() => {
-    if (isOpen) fetchDisabledModels();
-  }, [isOpen]);
+  const loadWarning = useMemo(() => summarizePickerFailures(loadFailures), [loadFailures]);
 
   const allProviders = useMemo(() => ({ ...OAUTH_PROVIDERS, ...FREE_PROVIDERS, ...FREE_TIER_PROVIDERS, ...APIKEY_PROVIDERS }), []);
 
@@ -651,6 +608,35 @@ export default function ModelSelectModal({
             : "Click to add, click again to remove. Search supports exclusions (e.g. claude -haiku) and RegEx (/pattern/)."}
         </span>
       </div>
+
+      {/* A failed load must not look like "nothing configured" */}
+      {loadWarning && (
+        <div
+          role="alert"
+          data-testid="picker-load-warning"
+          className="flex items-start gap-2 mb-3 px-2.5 py-2 bg-amber-500/10 border border-amber-500/30 rounded-lg text-xs text-amber-500"
+        >
+          <span className="material-symbols-outlined shrink-0" style={{ fontSize: "14px" }} aria-hidden="true">warning</span>
+          <span className="flex-1">{loadWarning.message}</span>
+          {loadWarning.sessionExpired && (
+            <a
+              href="/login"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="shrink-0 font-medium underline hover:no-underline"
+            >
+              Sign in
+            </a>
+          )}
+          <button
+            type="button"
+            onClick={retryLoad}
+            className="shrink-0 font-medium underline hover:no-underline cursor-pointer"
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       {/* Search & batch actions */}
       <div className="mb-3 space-y-2">

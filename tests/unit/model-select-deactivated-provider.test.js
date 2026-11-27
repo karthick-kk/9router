@@ -60,7 +60,9 @@ describe("ModelSelectModal source verification for deactivated providers", () =>
     expect(src).toMatch(/!deactivatedProviderIds\.has\(id\)/);
   });
 
-  it("fetches /api/providers on modal open", () => {
-    expect(src).toContain('fetch("/api/providers")');
+  it("requests /api/providers on modal open", () => {
+    // The request table feeds loadPickerData, which wraps fetch (see pickerData.js).
+    expect(src).toContain('"/api/providers"');
+    expect(src).toContain("loadPickerData");
   });
 });
